@@ -1,0 +1,5 @@
+# todo el proyecto vive en este namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: xsiam

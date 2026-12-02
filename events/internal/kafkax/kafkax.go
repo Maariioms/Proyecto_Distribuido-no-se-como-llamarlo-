@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+
+	"soc-mvp-distribuido/events/internal/obs"
 )
 
 // crea el topico si no existe y si ya existe no pasa nada
@@ -85,7 +87,9 @@ func Consume(ctx context.Context, brokers []string, topic, groupID string, handl
 			return err
 		}
 
+		result := "ok"
 		if err := processWithRetry(ctx, handle, msg, 3); err != nil {
+			result = "failed"
 			log.Printf("kafka: me rindo con %s partition=%d offset=%d: %v", topic, msg.Partition, msg.Offset, err)
 			if dlq != nil {
 				// se manda tal cual el mensaje original
@@ -94,6 +98,9 @@ func Consume(ctx context.Context, brokers []string, topic, groupID string, handl
 				}
 			}
 		}
+
+		// metrica de lo que procesa cada consumidor, se ve en prometheus por topico
+		obs.KafkaMessages.WithLabelValues(topic, result).Inc()
 
 		if err := r.CommitMessages(ctx, msg); err != nil {
 			return err

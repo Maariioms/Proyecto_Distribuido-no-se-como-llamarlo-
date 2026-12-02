@@ -1,0 +1,116 @@
+# middleware y frontend
+# el middleware es el load balancer, descubre los pods de cada servicio por DNS
+# se entra por port-forward desde la compu, ver scripts/k8s-up.ps1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: middleware
+  namespace: xsiam
+spec:
+  selector:
+    app: middleware
+  ports:
+    - port: 9000
+      targetPort: 9000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: middleware
+  namespace: xsiam
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: middleware
+  template:
+    metadata:
+      labels:
+        app: middleware
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: middleware
+          image: distribuido-middleware:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 9000
+          env:
+            - name: PORT
+              value: "9000"
+            # usa el DNS de kubernetes y no consul
+            - name: DISCOVERY
+              value: dns
+            # le habla a los backends por https en el 8443 presentando su certificado
+            - name: BACKEND_SCHEME
+              value: https
+            - name: BACKEND_PORT
+              value: "8443"
+            - name: TLS_CERT_DIR
+              value: /etc/tls
+            # las trazas van a jaeger por OTLP http
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://jaeger:4318
+          readinessProbe:
+            tcpSocket: { port: 9000 }
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 20m, memory: 24Mi }
+            limits: { memory: 128Mi }
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: tls-middleware
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: xsiam
+spec:
+  selector:
+    app: frontend
+  ports:
+    - port: 3000
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: xsiam
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: frontend
+          image: distribuido-frontend:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 3000
+          env:
+            # kubernetes pone HOSTNAME con el nombre del pod y next standalone lo usa pa decidir donde escuchar
+            # asi solo atiende en la IP del pod y el port-forward, que entra por localhost, se queda sin respuesta
+            - name: HOSTNAME
+              value: 0.0.0.0
+          readinessProbe:
+            httpGet: { path: /, port: 3000 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { memory: 192Mi }

@@ -1,0 +1,286 @@
+# los 3 microservicios, cada uno con 3 replicas
+# accounts, events y status
+#
+# lo que tienen en comun
+#   enableServiceLinks false -> pa que kubernetes no meta variables raras por cada Service
+#   SERVICE_ID sale del nombre del pod, asi en /health se ve cual replica contesto
+#   CONSUL_DISABLED -> en kubernetes el descubrimiento lo hace el DNS de los Services
+#   imagePullPolicy Never -> las imagenes se cargan a minikube desde docker, como en el K8_Lab del profe
+#   Service headless -> clusterIP None, el DNS regresa la IP de CADA pod y el middleware reparte entre ellos
+#
+# mTLS
+#   la API sale por el 8443 y exige el certificado del middleware
+#   el 9100 va SIN TLS y solo sirve /health pa los probes, pq kubelet no tiene certificado
+#   el certificado de cada servicio viene de un Secret llamado tls-<servicio>, creado desde k8s/certs/
+---
+# ==================== accounts ====================
+apiVersion: v1
+kind: Service
+metadata:
+  name: accounts
+  namespace: xsiam
+spec:
+  clusterIP: None
+  selector:
+    app: accounts
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+    - name: ops
+      port: 9100
+      targetPort: 9100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: accounts
+  namespace: xsiam
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: accounts
+  template:
+    metadata:
+      labels:
+        app: accounts
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: accounts
+          image: distribuido-accounts:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8443
+            - containerPort: 9100
+          env:
+            - name: SERVICE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SERVICE_NAME
+              value: accounts
+            - name: CONSUL_DISABLED
+              value: "true"
+            - name: PORT
+              value: "8080"
+            - name: TLS_CERT_DIR
+              value: /etc/tls
+            - name: KAFKA_BROKERS
+              value: kafka:9092
+            # las trazas van a jaeger por OTLP http
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://jaeger:4318
+            - name: DATABASE_URL
+              value: host=postgres user=soc password=soc dbname=soc port=5432 sslmode=disable
+          readinessProbe:
+            httpGet: { path: /health, port: 9100 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: 9100 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          # al borrar un pod kubernetes lo saca del DNS pero el middleware tarda hasta 5s en enterarse
+          # sin esto el pod muere de inmediato y en esos segundos le llegan peticiones a una IP muerta
+          # con el sleep sigue atendiendo 6s mas y el middleware ya dejo de mandarle trafico cuando se apaga
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "6"]
+          resources:
+            requests: { cpu: 20m, memory: 24Mi }
+            limits: { memory: 128Mi }
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: tls-accounts
+---
+# ==================== events ====================
+apiVersion: v1
+kind: Service
+metadata:
+  name: events
+  namespace: xsiam
+spec:
+  clusterIP: None
+  selector:
+    app: events
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+    - name: ops
+      port: 9100
+      targetPort: 9100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: events
+  namespace: xsiam
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: events
+  template:
+    metadata:
+      labels:
+        app: events
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: events
+          image: distribuido-events:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8443
+            - containerPort: 9100
+          env:
+            - name: SERVICE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SERVICE_NAME
+              value: events
+            - name: CONSUL_DISABLED
+              value: "true"
+            - name: PORT
+              value: "8080"
+            - name: TLS_CERT_DIR
+              value: /etc/tls
+            - name: KAFKA_BROKERS
+              value: kafka:9092
+            # las trazas van a jaeger por OTLP http
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://jaeger:4318
+            - name: DATABASE_URL
+              value: host=postgres user=soc password=soc dbname=soc port=5432 sslmode=disable
+            # 3 replicas x 45s = un evento inventado cada 15s en total
+            - name: GENERATOR_INTERVAL
+              value: 45s
+          readinessProbe:
+            httpGet: { path: /health, port: 9100 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: 9100 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          # al borrar un pod kubernetes lo saca del DNS pero el middleware tarda hasta 5s en enterarse
+          # sin esto el pod muere de inmediato y en esos segundos le llegan peticiones a una IP muerta
+          # con el sleep sigue atendiendo 6s mas y el middleware ya dejo de mandarle trafico cuando se apaga
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "6"]
+          resources:
+            requests: { cpu: 20m, memory: 24Mi }
+            limits: { memory: 128Mi }
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: tls-events
+---
+# ==================== status ====================
+apiVersion: v1
+kind: Service
+metadata:
+  name: status
+  namespace: xsiam
+spec:
+  clusterIP: None
+  selector:
+    app: status
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+    - name: ops
+      port: 9100
+      targetPort: 9100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: status
+  namespace: xsiam
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: status
+  template:
+    metadata:
+      labels:
+        app: status
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: status
+          image: distribuido-status:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8443
+            - containerPort: 9100
+          env:
+            - name: SERVICE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SERVICE_NAME
+              value: status
+            - name: CONSUL_DISABLED
+              value: "true"
+            - name: PORT
+              value: "8080"
+            - name: TLS_CERT_DIR
+              value: /etc/tls
+            - name: KAFKA_BROKERS
+              value: kafka:9092
+            # las trazas van a jaeger por OTLP http
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://jaeger:4318
+            # sqlite en un volumen temporal por pod, cada replica lleva su propia cuenta
+            - name: SQLITE_PATH
+              value: /data/status.db
+          readinessProbe:
+            httpGet: { path: /heartbeat, port: 9100 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /heartbeat, port: 9100 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          # al borrar un pod kubernetes lo saca del DNS pero el middleware tarda hasta 5s en enterarse
+          # sin esto el pod muere de inmediato y en esos segundos le llegan peticiones a una IP muerta
+          # con el sleep sigue atendiendo 6s mas y el middleware ya dejo de mandarle trafico cuando se apaga
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "6"]
+          resources:
+            requests: { cpu: 20m, memory: 24Mi }
+            limits: { memory: 128Mi }
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/tls
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: tls
+          secret:
+            secretName: tls-status
+        - name: data
+          emptyDir: {}

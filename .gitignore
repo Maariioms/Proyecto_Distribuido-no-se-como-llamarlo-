@@ -45,3 +45,5 @@ SKILL.md
 frontend-library.md
 
 /Apuntes
+# certificados y llaves de mtls, se generan con k8s/certs.sh
+k8s/certs/

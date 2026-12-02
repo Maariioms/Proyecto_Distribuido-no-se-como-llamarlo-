@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 
 	eventsv1 "soc-mvp-distribuido/events/gen/eventspb/events/v1"
 	"soc-mvp-distribuido/events/internal/consul"
@@ -21,10 +20,16 @@ import (
 	"soc-mvp-distribuido/events/internal/db"
 	"soc-mvp-distribuido/events/internal/grpcserver"
 	"soc-mvp-distribuido/events/internal/kafkax"
+	"soc-mvp-distribuido/events/internal/mtls"
+	"soc-mvp-distribuido/events/internal/obs"
 	"soc-mvp-distribuido/events/internal/repository"
 )
 
 func main() {
+	// logs en json, metricas y trazas, lo primero pa que todo lo demas ya salga estructurado
+	shutdownObs := obs.Setup("events")
+	defer shutdownObs(context.Background())
+
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		dsn = "host=localhost user=soc password=soc dbname=soc_events port=5432 sslmode=disable"
@@ -51,11 +56,18 @@ func main() {
 
 	eventController := controller.NewEventController(eventRepo)
 
-	controller.StartGenerator(eventRepo, 15*time.Second)
+	// cada cuanto inventa un evento el generador
+	// con 3 replicas en kubernetes se pone 45s pa que entre todas salga uno cada 15s
+	genEvery := 15 * time.Second
+	if v, err := time.ParseDuration(os.Getenv("GENERATOR_INTERVAL")); err == nil && v > 0 {
+		genEvery = v
+	}
+	controller.StartGenerator(eventRepo, genEvery)
 
 	r := chi.NewRouter()
-	r.Use(middleware.Logger)
+	r.Use(obs.Observe("events"))
 	r.Use(corsMiddleware)
+	r.Handle("/metrics", obs.MetricsHandler())
 
 	r.Get("/health", controller.Health)
 	r.Route("/api/events", func(r chi.Router) {
@@ -99,7 +111,37 @@ func main() {
 		log.Printf("WARNING: %v", err)
 	}
 
-	srv := &http.Server{Addr: ":" + port, Handler: r}
+	srv := &http.Server{Addr: ":" + port, Handler: obs.Wrap("events", r)}
+
+	// con TLS_CERT_DIR la API sale por el 8443 exigiendo certificado de cliente
+	// y se deja un puerto de operaciones 9100 SIN TLS solo pa probes y metricas
+	// kubelet no tiene certificado cliente asi que no podria revisar el puerto 8443
+	// si TLS_CERT_DIR esta puesto y faltan archivos el servicio se detiene y no cae a http plano
+	tlsDir := mtls.Dir()
+	if tlsDir != "" {
+		tlsCfg, err := mtls.ServerConfig(tlsDir)
+		if err != nil {
+			log.Fatalf("mtls activado pero no se pudo cargar: %v", err)
+		}
+
+		ops := chi.NewRouter()
+		ops.Handle("/metrics", obs.MetricsHandler())
+		ops.Get("/health", controller.Health)
+		go func() {
+			log.Printf("[%s] operaciones sin TLS en :9100", os.Getenv("SERVICE_ID"))
+			if err := http.ListenAndServe(":9100", ops); err != nil {
+				log.Fatalf("puerto de operaciones: %v", err)
+			}
+		}()
+
+		// solo el middleware puede hablarle a la API
+		srv = &http.Server{
+			Addr:      ":8443",
+			Handler:   obs.Wrap("events", mtls.RequireCN("middleware")(r)),
+			TLSConfig: tlsCfg,
+			ErrorLog:  mtls.ErrorLogger(),
+		}
+	}
 
 	// docker manda SIGTERM con "docker stop"
 	// al recibirlo nos damos de baja de consul y apagamos los dos servidores sin cortar nada
@@ -117,8 +159,15 @@ func main() {
 	}()
 
 	log.Printf("[%s] listening on :%s", os.Getenv("SERVICE_ID"), port)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatal(err)
+	var serveErr error
+	if tlsDir != "" {
+		log.Printf("[%s] mTLS escuchando en %s", os.Getenv("SERVICE_ID"), srv.Addr)
+		serveErr = srv.ListenAndServeTLS("", "")
+	} else {
+		serveErr = srv.ListenAndServe()
+	}
+	if serveErr != nil && serveErr != http.ErrServerClosed {
+		log.Fatal(serveErr)
 	}
 }
 

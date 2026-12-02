@@ -1,20 +1,24 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
+
+	"soc-mvp-distribuido/middleware/internal/obs"
 )
 
 // una fila de routes.json -> los paths que empiezan con Prefix le tocan al servicio Service de consul
@@ -35,6 +39,10 @@ type balancer struct {
 	mu        sync.RWMutex
 	instances []*url.URL
 	next      atomic.Uint64
+
+	// con mtls cada servicio tiene su transport con el certificado del middleware
+	// nil = http normal como siempre
+	transport http.RoundTripper
 }
 
 func (b *balancer) setInstances(instances []*url.URL) {
@@ -42,7 +50,7 @@ func (b *balancer) setInstances(instances []*url.URL) {
 	defer b.mu.Unlock()
 
 	if len(b.instances) != len(instances) {
-		log.Printf("consul: %s ahora tiene %d instancia(s) sana(s)", b.service, len(instances))
+		log.Printf("discovery: %s ahora tiene %d instancia(s) sana(s)", b.service, len(instances))
 	}
 	b.instances = instances
 }
@@ -99,13 +107,63 @@ func queryConsul(consulAddr, service string) ([]*url.URL, error) {
 	return instances, nil
 }
 
+// descubrimiento por DNS pa kubernetes
+// un Service headless regresa la IP de CADA pod en vez de una sola
+// asi el balancer reparte entre los pods y no deja que kube-proxy escoja por nosotros
+// con DISCOVERY=dns esto reemplaza a consul y el balancer es el mismo
+func queryDNS(service, scheme, port string) ([]*url.URL, error) {
+	ips, err := net.LookupHost(service)
+	if err != nil {
+		return nil, err
+	}
+	// ordenadas pa que el round-robin no cambie de orden en cada consulta
+	sort.Strings(ips)
+
+	instances := make([]*url.URL, 0, len(ips))
+	for _, ip := range ips {
+		u, err := url.Parse(fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(ip, port)))
+		if err != nil {
+			continue
+		}
+		instances = append(instances, u)
+	}
+	return instances, nil
+}
+
+// DISCOVERY=dns usa el DNS de kubernetes y cualquier otro valor usa consul
+func discoveryDNS() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("DISCOVERY")), "dns")
+}
+
+// a donde le pega el middleware en cada pod
+// http en 8080 por defecto y con mtls es https en 8443
+func backendScheme() string {
+	if v := strings.TrimSpace(os.Getenv("BACKEND_SCHEME")); v != "" {
+		return v
+	}
+	return "http"
+}
+
+func backendPort() string {
+	if v := strings.TrimSpace(os.Getenv("BACKEND_PORT")); v != "" {
+		return v
+	}
+	return "8080"
+}
+
 // actualiza la lista de instancias de cada servicio
 // si consul no contesta se queda con la lista anterior y no deja todo vacio
 func refreshAll(balancers []*balancer, consulAddr string) {
 	for _, b := range balancers {
-		instances, err := queryConsul(consulAddr, b.service)
+		var instances []*url.URL
+		var err error
+		if discoveryDNS() {
+			instances, err = queryDNS(b.service, backendScheme(), backendPort())
+		} else {
+			instances, err = queryConsul(consulAddr, b.service)
+		}
 		if err != nil {
-			log.Printf("consul: no se pudo consultar %q, sigo con la lista anterior: %v", b.service, err)
+			log.Printf("discovery: no se pudo consultar %q, sigo con la lista anterior: %v", b.service, err)
 			continue
 		}
 		b.setInstances(instances)
@@ -140,9 +198,24 @@ func loadRoutes(path string) []*balancer {
 		log.Fatalf("parsing routes file: %v", err)
 	}
 
+	// si hay TLS_CERT_DIR el middleware le habla a los backends con mtls
+	// y si faltan los archivos se detiene en vez de caer a http plano
+	tlsDir := strings.TrimSpace(os.Getenv("TLS_CERT_DIR"))
+
 	balancers := make([]*balancer, 0, len(routes))
 	for _, route := range routes {
-		balancers = append(balancers, &balancer{prefix: route.Prefix, service: route.Service})
+		b := &balancer{prefix: route.Prefix, service: route.Service}
+		if tlsDir != "" {
+			t, err := newMTLSTransport(tlsDir, route.Service)
+			if err != nil {
+				log.Fatalf("mtls activado pero no se pudo cargar: %v", err)
+			}
+			b.transport = t
+		}
+		balancers = append(balancers, b)
+	}
+	if tlsDir != "" {
+		log.Printf("mtls activo, el middleware se presenta con su certificado a cada backend")
 	}
 	return balancers
 }
@@ -159,6 +232,9 @@ func findBalancer(balancers []*balancer, path string) *balancer {
 }
 
 func main() {
+	shutdownObs := obs.Setup("middleware")
+	defer shutdownObs(context.Background())
+
 	routesPath := os.Getenv("ROUTES_FILE")
 	if routesPath == "" {
 		routesPath = "./routes.json"
@@ -171,25 +247,34 @@ func main() {
 
 	balancers := loadRoutes(routesPath)
 	startDiscoveryLoop(balancers, consulAddr, 5*time.Second)
-	log.Printf("loaded %d routes from %s, discovery via %s", len(balancers), routesPath, consulAddr)
+	// el log dice de donde salen las instancias, consul en compose y el DNS de los Services en kubernetes
+	if discoveryDNS() {
+		log.Printf("loaded %d routes from %s, discovery via DNS de kubernetes, backends en %s puerto %s", len(balancers), routesPath, backendScheme(), backendPort())
+	} else {
+		log.Printf("loaded %d routes from %s, discovery via %s", len(balancers), routesPath, consulAddr)
+	}
 
 	// ---- grpc ----
 	// pa grpc busca en consul los servicios "*-grpc" que registra cada backend con RegisterGRPC
 	// es el mismo balancer y el mismo loop de arriba
 	// solo cambian los nombres que pregunta
-	accountsGRPC := &balancer{service: "accounts-grpc"}
-	eventsGRPC := &balancer{service: "events-grpc"}
-	statusGRPC := &balancer{service: "status-grpc"}
-	startDiscoveryLoop([]*balancer{accountsGRPC, eventsGRPC, statusGRPC}, consulAddr, 5*time.Second)
+	// en kubernetes el proxy grpc no se levanta, ahi solo va http
+	if !discoveryDNS() {
+		accountsGRPC := &balancer{service: "accounts-grpc"}
+		eventsGRPC := &balancer{service: "events-grpc"}
+		statusGRPC := &balancer{service: "status-grpc"}
+		startDiscoveryLoop([]*balancer{accountsGRPC, eventsGRPC, statusGRPC}, consulAddr, 5*time.Second)
 
-	grpcPort := os.Getenv("GRPC_PORT")
-	if grpcPort == "" {
-		grpcPort = "9001"
+		grpcPort := os.Getenv("GRPC_PORT")
+		if grpcPort == "" {
+			grpcPort = "9001"
+		}
+		startGRPCProxy(grpcPort, accountsGRPC, eventsGRPC, statusGRPC)
 	}
-	startGRPCProxy(grpcPort, accountsGRPC, eventsGRPC, statusGRPC)
 
 	r := chi.NewRouter()
-	r.Use(middleware.Logger)
+	r.Use(obs.Observe("middleware"))
+	r.Handle("/metrics", obs.MetricsHandler())
 
 	r.Handle("/*", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		b := findBalancer(balancers, req.URL.Path)
@@ -206,6 +291,8 @@ func main() {
 		log.Printf("dispatching %s %s -> %s", req.Method, req.URL.Path, instance)
 
 		proxy := httputil.NewSingleHostReverseProxy(instance)
+		// el transport lleva el certificado si hay mtls y ademas propaga la traza
+		proxy.Transport = obs.Transport(b.transport)
 		proxy.ServeHTTP(w, req)
 	}))
 
@@ -215,7 +302,7 @@ func main() {
 	}
 
 	log.Printf("middleware listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, r); err != nil {
+	if err := http.ListenAndServe(":"+port, obs.Wrap("middleware", r)); err != nil {
 		log.Fatal(err)
 	}
 }

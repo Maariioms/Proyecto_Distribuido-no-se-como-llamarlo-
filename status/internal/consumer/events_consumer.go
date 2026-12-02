@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -24,6 +25,14 @@ func StartEventsConsumer(ctx context.Context, brokers string) {
 		log.Printf("WARNING: no se pudo crear el topico %s: %v", kafkax.TopicEventsCreated, err)
 	}
 
+	// un group por pod
+	// si las 3 replicas compartieran group se repartirian las particiones y cada una veria solo un pedazo
+	// con un group distinto cada replica recibe todos los mensajes
+	group := kafkax.GroupStatusCounter
+	if id := os.Getenv("SERVICE_ID"); id != "" {
+		group = group + "-" + id
+	}
+
 	handle := func(_ context.Context, msg kafka.Message) error {
 		var m kafkax.EventMessage
 		if err := json.Unmarshal(msg.Value, &m); err != nil {
@@ -36,7 +45,7 @@ func StartEventsConsumer(ctx context.Context, brokers string) {
 	// su propia goroutine y si Consume falla se vuelve a entrar despues de 3s
 	go func() {
 		for ctx.Err() == nil {
-			err := kafkax.Consume(ctx, list, kafkax.TopicEventsCreated, kafkax.GroupStatusCounter, handle, nil)
+			err := kafkax.Consume(ctx, list, kafkax.TopicEventsCreated, group, handle, nil)
 			if err != nil {
 				log.Printf("kafka: consumidor de events.created se cayo, reintento: %v", err)
 			}

@@ -1,15 +1,334 @@
-# Primer log
+# XSIAM-sito
 
--   XSIAM-SITO (nombre en proceso)
--   Definitivamente tengo que hacer un commit actualizando la documentacion xd
+Mini SIEM con temática de centro de operaciones de seguridad. Recibe eventos, los guarda, los muestra en un tablero en vivo y reparte el trabajo entre microservicios que corren en Kubernetes. Proyecto de la materia de Sistemas Distribuidos.
 
-## Nginx
+| | |
+|---|---|
+| **Autor** | Mario Jesús Morales Santiago, matrícula 0261313 |
+| **Materia** | Sistemas Distribuidos |
+| **Estado** | Entrega final, corre en Kubernetes y en Docker Compose |
 
-Esta el cntenedor `nginx-gateway/` que es la imagen `nginx:alpine` + `nginx.conf` en el puerto `8000`.
-Va entre el frontend y los backends, y corre en paralelo al middleware en Go que esta en el puerto `9000`:
-los dos hacen lo mismo(?) [tengo que entender biene esto aun xd]
+## Contenido
 
-Claude explanation: 
+1. [Qué es](#1-qué-es)
+2. [Arquitectura](#2-arquitectura)
+3. [Módulos](#3-módulos)
+4. [Tecnologías](#4-tecnologías)
+5. [Dos modos de despliegue](#5-dos-modos-de-despliegue)
+6. [Cómo correrlo](#6-cómo-correrlo)
+7. [Seguridad](#7-seguridad)
+8. [Observabilidad](#8-observabilidad)
+9. [Estructura del repositorio](#9-estructura-del-repositorio)
+10. [Pruebas](#10-pruebas)
+11. [Limitaciones y trabajo futuro](#11-limitaciones-y-trabajo-futuro)
+12. [Evidencia por etapa](#12-evidencia-por-etapa)
+
+---
+
+## 1. Qué es
+
+Un SIEM junta eventos de seguridad de distintas fuentes, los guarda y le deja a un analista verlos y reaccionar. XSIAM-sito es una versión chica de eso, pensada para practicar cómo se arma un sistema distribuido.
+
+La idea central es que **no es un programa grande sino varios programas chicos que se hablan entre sí**, y que si uno se cae los demás siguen funcionando.
+
+Lo que tiene:
+
+-   **3 microservicios** en Go, `accounts`, `events` y `status`, con **3 réplicas cada uno** en Kubernetes
+-   Un **balanceador de carga** propio, el `middleware`, que reparte entre las réplicas
+-   Un **tablero en vivo** en Next.js con eventos, filtros, avisos de eventos graves y detalle
+-   **Mensajería asíncrona** con Apache Kafka entre los servicios
+-   **mTLS** entre el balanceador y los servicios
+-   **Observabilidad completa** con logs, métricas y trazas
+-   Dos formas de correrlo, **Kubernetes** y **Docker Compose**
+
+## 2. Arquitectura
+
+```mermaid
+flowchart TB
+    user(["Analista"])
+
+    subgraph k8s["Namespace xsiam · minikube"]
+        direction TB
+
+        subgraph edge["Entrada"]
+            fe["frontend<br/>Next.js :3000"]
+            mw["middleware<br/>balanceador :9000<br/>cliente mTLS"]
+        end
+
+        subgraph svc["Microservicios · 3 réplicas cada uno"]
+            acc["accounts<br/>usuarios y login"]
+            ev["events<br/>eventos de seguridad"]
+            st["status<br/>salud y contadores"]
+        end
+
+        subgraph data["Datos y mensajería"]
+            kafka[("Kafka<br/>accounts.activity<br/>events.created")]
+            pg[("PostgreSQL")]
+        end
+
+        subgraph obs["Observabilidad"]
+            prom["Prometheus :9090"]
+            jaeger["Jaeger :16686"]
+        end
+    end
+
+    user --> fe
+    user --> mw
+    mw -->|"mTLS :8443"| acc
+    mw -->|"mTLS :8443"| ev
+    mw -->|"mTLS :8443"| st
+    acc --> pg
+    ev --> pg
+    acc -->|"publica"| kafka
+    kafka -->|"lee"| ev
+    ev -->|"publica"| kafka
+    kafka -->|"lee"| st
+    svc -.->|"/metrics :9100"| prom
+    svc -.->|"trazas OTLP :4318"| jaeger
+```
+
+Hay **dos formas de comunicarse** y conviene distinguirlas:
+
+| Forma | Quiénes | Cómo es |
+|---|---|---|
+| **Directa**, se espera la respuesta | Navegador con middleware, y middleware con los servicios | Se pide y se espera. Va con mTLS entre el middleware y los servicios |
+| **Por mensajes**, no se espera | accounts con events, y events con status | Se deja el mensaje en Kafka y se sigue. Los servicios no se conocen entre sí |
+
+Un inicio de sesión de punta a punta:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Analista
+    participant MW as Middleware
+    participant AC as accounts
+    participant PG as PostgreSQL
+    participant KF as Kafka
+    participant EV as events
+    participant ST as status
+
+    A->>MW: POST /api/accounts/login
+    MW->>AC: Reenvía por mTLS al puerto 8443
+    AC->>PG: Busca el usuario y valida la contraseña
+    PG-->>AC: Resultado
+    AC-->>MW: 200 o 401
+    MW-->>A: Respuesta
+    AC--)KF: login_success o login_failed en accounts.activity
+    KF--)EV: Entrega el mensaje
+    EV->>PG: Guarda el evento
+    EV--)KF: Aviso en events.created
+    KF--)ST: Entrega el aviso
+    ST->>ST: Suma al contador por severidad
+    A->>MW: GET /api/events cada 3 segundos
+    MW-->>A: Lista con el evento nuevo
+```
+
+Si `events` está apagado cuando alguien hace login, el login responde igual. Los mensajes esperan en Kafka y se guardan cuando `events` vuelve.
+
+## 3. Módulos
+
+| Módulo | Qué hace | Habla con |
+|---|---|---|
+| **frontend** | El tablero. Consulta cada 3 segundos y pinta eventos, contadores y avisos | Middleware |
+| **middleware** | Recibe cada petición, elige una réplica sana del servicio que toca y la reparte por turnos | Frontend y los 3 servicios |
+| **accounts** | Registra usuarios y valida el login. Avisa en Kafka cada registro y login | PostgreSQL y Kafka |
+| **events** | Guarda y lista eventos. Lee los avisos de accounts, inventa eventos simulados y anuncia cada evento guardado | Kafka y PostgreSQL |
+| **status** | Salud del sistema. Cuenta los eventos nuevos que le avisan por Kafka | Kafka y SQLite propio |
+| **Kafka** | Buzón de mensajes entre servicios. Desacopla al que manda del que recibe | accounts, events y status |
+| **PostgreSQL** | Guarda usuarios y eventos | accounts y events |
+| **Prometheus** | Lee las métricas de cada pod | Todos los pods |
+| **Jaeger** | Guarda y dibuja las trazas | Todos los servicios |
+
+`accounts` y `events` siguen el patrón **controller, repositorio y modelo**, así que el controller no sabe si los datos vienen de PostgreSQL. `status` usa un Singleton, el `Tracker`. El aviso a otros servicios va por una interfaz, `Publisher`, que primero se implementó con gRPC y ahora con Kafka sin tocar el controller.
+
+## 4. Tecnologías
+
+| Capa | Tecnología |
+|---|---|
+| Servicios | Go 1.22, chi, GORM |
+| Frontend | Next.js 16, React 19, Tailwind |
+| Datos | PostgreSQL 16, SQLite |
+| Mensajería | Apache Kafka 3.8 en modo KRaft, cliente segmentio/kafka-go |
+| Contenedores | Docker, Docker Compose |
+| Orquestación | Kubernetes sobre minikube |
+| Descubrimiento | DNS de Kubernetes, o Consul en Docker Compose |
+| Seguridad | TLS 1.3, certificados con openssl |
+| Logs | Zap en JSON |
+| Métricas | Prometheus |
+| Trazas | OpenTelemetry y Jaeger |
+| Otros protocolos | gRPC y Protocol Buffers, solo en Docker Compose |
+
+## 5. Dos modos de despliegue
+
+El proyecto creció por etapas y las dos formas de correrlo siguen funcionando.
+
+| | Docker Compose | Kubernetes |
+|---|---|---|
+| Réplicas | 1 por servicio | **3 por microservicio** |
+| Descubrimiento | Consul | DNS de los Services |
+| Balanceo | Middleware y Nginx | Middleware |
+| Entre servicios y middleware | Sin cifrar | **mTLS** |
+| gRPC | Sí | No entra |
+| Observabilidad | Logs de Docker | Logs JSON, métricas y trazas |
+| Reemplazo de un servicio caído | Manual | Automático |
+
+```mermaid
+flowchart LR
+    cli(["Cliente"]) --> ng["nginx :8000"]
+    cli --> mw["middleware<br/>:9000 http · :9001 gRPC"]
+    ng --> svc["accounts · events · status"]
+    mw --> svc
+    mw -->|"pregunta quién está vivo"| consul["Consul :8500"]
+    svc -. "se registran" .-> consul
+    svc --> kafka[("Kafka")]
+    svc --> pg[("PostgreSQL")]
+```
+
+*Modo Docker Compose. En Kubernetes desaparecen Nginx y Consul porque el DNS de los Services ya cumple esa función.*
+
+## 6. Cómo correrlo
+
+### Con Kubernetes, la entrega final
+
+Hace falta Docker Desktop y minikube. Un solo comando construye las imágenes, las carga, genera los certificados y despliega:
+
+```powershell
+.\scripts\k8s-up.ps1
+kubectl get pods -n xsiam
+```
+
+| Qué | Dirección |
+|---|---|
+| Tablero | `http://localhost:3000` |
+| Middleware | `http://localhost:9000` |
+| Prometheus | `http://localhost:9090` |
+| Jaeger | `http://localhost:16686` |
+
+El script registra el usuario `analista.demo` con contraseña `demo1234` para entrar al tablero.
+
+| Comando | Para qué |
+|---|---|
+| `.\scripts\k8s-up.ps1 -SkipBuild` | Volver a abrir los accesos sin reconstruir imágenes |
+| `.\scripts\k8s-up.ps1 -Down` | Borrar el namespace. Se pierden usuarios y eventos |
+| `.\scripts\k8s-demo.ps1 -Pause` | La demo completa, un paso a la vez |
+| `.\scripts\simulate.ps1 -Mode normal` | Generar tráfico para ver el tablero moverse |
+| `minikube stop` | Apagar el clúster y liberar memoria |
+
+### Con Docker Compose
+
+```bash
+docker compose up -d --build
+```
+
+| Qué | Dirección |
+|---|---|
+| Tablero | `http://localhost:3000` |
+| Middleware, http | `http://localhost:9000` |
+| Middleware, gRPC | `localhost:9001` |
+| Nginx | `http://localhost:8000` |
+| Consul | `http://localhost:8500` |
+
+## 7. Seguridad
+
+El **mTLS** protege las llamadas directas, del middleware a cada servicio.
+
+-   El middleware se conecta por HTTPS al puerto `8443` y presenta un certificado de cliente
+-   Los servicios exigen un certificado firmado por la CA del proyecto, usan TLS 1.3 como mínimo y **solo aceptan la identidad `middleware`**
+-   Los certificados los genera `k8s/certs.sh` con openssl y viven en Secrets de Kubernetes
+-   Si faltan los certificados el servicio **se detiene**, no cae a HTTP en silencio
+-   El puerto `9100` va sin TLS y solo sirve salud y métricas, porque `kubelet` y Prometheus no tienen certificado de cliente
+
+```mermaid
+flowchart LR
+    ca["CA del proyecto<br/>ca.crt"]
+    ca -->|"firma"| c1["Certificado cliente<br/>CN = middleware<br/>clientAuth"]
+    ca -->|"firma"| s1["Certificados de servidor<br/>accounts · events · status<br/>serverAuth"]
+    c1 --> mw["middleware"]
+    s1 --> sv["servicios :8443"]
+    mw ==>|"mTLS · TLS 1.3"| sv
+    sv -->|"verifican CA e identidad"| mw
+```
+
+| Conexión | Protección |
+|---|---|
+| Middleware con los servicios | **mTLS** |
+| Servicios con Kafka | Sin cifrar |
+| Servicios con PostgreSQL | Sin cifrar |
+| Navegador con tablero y middleware | Sin cifrar, por `localhost` |
+
+## 8. Observabilidad
+
+Tres cosas que contestan tres preguntas distintas, y se unen con el `trace_id`:
+
+| Pilar | Pregunta | Herramienta | Dónde se ve |
+|---|---|---|---|
+| **Logs** | ¿Qué pasó exactamente? | Zap, JSON | `kubectl logs -n xsiam <pod>` |
+| **Métricas** | ¿Cuántas veces y qué tan rápido? | Prometheus | `http://localhost:9090` |
+| **Trazas** | ¿Por dónde pasó una petición y dónde tardó? | OpenTelemetry y Jaeger | `http://localhost:16686` |
+
+Cada línea de log trae el `trace_id`. Se copia en Jaeger y abre la traza de esa petición.
+
+Métricas propias: `http_requests_total`, `http_request_duration_seconds`, `logins_total`, `events_created_total`, `kafka_messages_total` y `mtls_handshake_failures_total`. Todo vive en `internal/obs`, el mismo paquete en los cuatro servicios.
+
+## 9. Estructura del repositorio
+
+```
+.
+├── backend/          servicio accounts
+├── events/           servicio events
+├── status/           servicio status
+├── middleware/       balanceador de carga
+├── nginx-gateway/    gateway alternativo, solo en Docker Compose
+├── src/              frontend en Next.js
+├── proto/            contratos gRPC
+├── k8s/              manifiestos de Kubernetes y certs.sh
+├── scripts/          k8s-up, k8s-demo y simulate
+├── docker-compose.yml
+└── plan.md           plan y estado de la entrega final
+```
+
+Los servicios de Go comparten la forma básica: `cmd/api` con el arranque, `internal/controller` y los paquetes transversales `consul`, `kafkax`, `mtls` y `obs`, que son el mismo archivo en cada servicio.
+
+## 10. Pruebas
+
+| Qué se probó | Resultado |
+|---|---|
+| 9 pods de los 3 microservicios en `Running` | 9 de 9 |
+| Reparto del middleware entre las 3 réplicas | Contestan por turnos |
+| mTLS sin certificado | Rechazado, `certificate required` |
+| mTLS con el certificado del middleware | Responde |
+| mTLS con el certificado de otra identidad | Rechazado, `bad certificate` |
+| Tests automáticos de la PKI en Go | 6 de 6 |
+| Login por el middleware | 200 con contraseña correcta y 401 con incorrecta |
+| Eventos por Kafka | Llegan y se guardan |
+| Borrar un pod mientras se hacen logins | Las 6 peticiones siguientes dan 200 |
+| Destinos de Prometheus | 10 de 10 arriba |
+| Trazas | Los 4 servicios mandan, y un login cruza middleware y accounts |
+
+El detalle con las salidas reales está en la sección [Evidencia por etapa](#12-evidencia-por-etapa).
+
+## 11. Limitaciones y trabajo futuro
+
+-   La traza **se corta en Kafka**, el encabezado `traceparent` no viaja dentro de los mensajes
+-   El mTLS cubre solo al middleware con los servicios, no a Kafka ni a PostgreSQL
+-   No hay revocación ni rotación de certificados, duran 365 días
+-   Kafka es un solo nodo y guarda en un volumen temporal
+-   La entrega es **al menos una vez**, así que un evento puede duplicarse
+-   El consumidor guarda la hora en que procesa y no la hora real del evento
+-   El middleware es una sola réplica
+-   El middleware responde 200 con el cuerpo de un error si el cliente manda `Expect: 100-continue`, como hace PowerShell 5.1. Los navegadores no lo mandan
+-   Todo corre en una sola máquina con minikube, no en máquinas distintas
+
+## 12. Evidencia por etapa
+
+Cada etapa del proyecto dejó pruebas con salidas reales. Se conservan aquí tal como se hicieron.
+
+### 12.1 Nginx
+
+El contenedor `nginx-gateway/` es la imagen `nginx:alpine` con un `nginx.conf`, y escucha en el puerto `8000`.
+Va entre el frontend y los backends, en paralelo al middleware en Go del puerto `9000`.
+
+Los dos son reverse proxies. La diferencia es que en Nginx las direcciones de los backends estan escritas a mano en el archivo, y el middleware las descubre por Consul o por DNS.
 
 ```
 cliente -> nginx-gateway (:8000) -> accounts / events / status
@@ -30,7 +349,7 @@ curl localhost:8000/api/events
 curl localhost:8000/health
 ```
 
-## gRPC + protobuf
+### 12.2 gRPC y protobuf
 
 -   Cada backend ahora tiene DOS puertos -> el http de siempre en el `8080` y uno grpc en el `50051`
 -   Los dos usan el mismo repositorio y solo cambia como llegan las peticiones
@@ -42,7 +361,7 @@ accounts --gRPC--> events                                                servici
 frontend / curl   -> middleware (:9000) -> http igual que antes
 ```
 
-### Como esta armado
+#### Como esta armado
 
 -   `proto/<servicio>/v1/<servicio>.proto` -> los contratos `accounts.v1` `events.v1` y `status.v1`. Solo rpc unarios osea una peticion y una respuesta
 -   `*/gen/` -> codigo generado con `protoc`. Ya esta commiteado asi que no hace falta instalar nada. Pa regenerarlo es `make proto` o `sh proto.sh` y corre todo dentro de docker
@@ -56,7 +375,7 @@ frontend / curl   -> middleware (:9000) -> http igual que antes
 | `50051` `50052` `50053` | grpc directo de accounts, events y status |
 | `9001` | grpc del middleware que es el load balancer |
 
-### Probar con grpcurl
+#### Probar con grpcurl
 
 No hace falta instalarlo. Se corre con docker dentro de la red del compose:
 
@@ -189,11 +508,11 @@ $ grpcurl -d '{"username":"grpc.demo","password":"demo1234"}' middleware:9001 ac
 no se pudo avisar a events (login_success): rpc error: code = Unavailable ...
 ```
 
-### Nota
+#### Nota
 
 Pa que `Register` regresara `AlreadyExists` y el http un 409 hubo que activar `TranslateError: true` en `backend/internal/db/db.go`. Sin eso gorm no convertia el error del username repetido y salia un 500.
 
-## Kafka
+### 12.3 Kafka
 
 -   Cola de mensajeria asincrona entre los backends con `apache/kafka:3.8.0` en modo KRaft osea sin zookeeper, un solo nodo que es broker y controller
 -   Mismo esquema del `kafka_example` del profe -> `segmentio/kafka-go` y un helper `kafkax` con `EnsureTopic` `NewWriter` `Consume` y `processWithRetry`
@@ -205,7 +524,7 @@ accounts --> [accounts.activity] --> events --> [events.created] --> status
                      +--> [accounts.activity.dlq]   los que fallan 3 veces
 ```
 
-### Topicos y quien los usa
+#### Topicos y quien los usa
 
 | Topico | Productor | Consumidor, group | Pa que |
 |---|---|---|---|
@@ -217,7 +536,7 @@ accounts --> [accounts.activity] --> events --> [events.created] --> status
 -   Mensaje json `{type, severity, at}` y la key es el `type` pa que el mismo tipo caiga en la misma particion y se mantenga el orden
 -   Cada group tiene su propia copia de los mensajes. Si despues otro servicio se une con otro group tambien recibe todo
 
-### Como esta armado
+#### Como esta armado
 
 -   `*/internal/kafkax/` -> el helper, igual en backend events y status como `consul.go`. `topics.go` tiene los nombres de topicos y groups
 -   `backend/internal/events/kafka_publisher.go` -> implementa la interfaz `Publisher` que ya existia. Por eso el controller de accounts no cambio. Si hay `KAFKA_BROKERS` usa kafka, si no cae a grpc y si no hay nada usa `Noop`
@@ -227,7 +546,7 @@ accounts --> [accounts.activity] --> events --> [events.created] --> status
 -   El offset se confirma hasta que el handler termina bien. Es at-least-once y si el servicio se cae a la mitad el mensaje puede llegar dos veces. Un id unico por evento lo arreglaria pero cambia el esquema y no se hizo
 -   Docker -> el servicio `kafka` tiene dos puertas. `kafka:9092` pa los contenedores y `localhost:29092` pa tu compu
 
-### Probar
+#### Probar
 
 ```bash
 docker compose up -d --build
@@ -306,7 +625,155 @@ kafka: accounts.activity partition=0 offset=3 -> evento login_success guardado
 
 Los 3 eventos aparecieron al volver y no se perdio ninguno.
 
-### Nota
+#### Nota
 
 -   La DLQ se crea pero no se probo forzando un fallo. Solo se usa si un mensaje falla 3 intentos seguidos
 -   El grpc de accounts a events sigue en el codigo como fallback. En el compose esta comentado `EVENTS_GRPC_ADDR` pa que de verdad use kafka
+
+### 12.4 Kubernetes, mTLS y observabilidad
+
+Entrega final. Todo el proyecto corre en un cluster de Kubernetes con minikube dentro del namespace `xsiam`. El modo `docker compose` sigue funcionando igual que antes.
+
+-   Los 3 microservicios `accounts` `events` y `status` son un `Deployment` cada uno con `replicas: 3` y eso da 9 pods
+-   Postgres y Kafka corren como `StatefulSet`
+-   Consul y Nginx no entran en k8s pq Kubernetes ya descubre servicios con el DNS de los Services. En compose siguen igual
+-   gRPC tampoco entra en k8s pa acotar y sigue en el codigo y en compose
+
+```
+navegador -> frontend / middleware (port-forward)
+middleware --mTLS :8443--> accounts x3 / events x3 / status x3
+accounts --> Kafka --> events --> Kafka --> status
+todos los pods -> /metrics a Prometheus, trazas a Jaeger, logs json por kubectl logs
+```
+
+#### Levantar
+
+Hace falta Docker Desktop y minikube. Un solo comando construye, carga las imagenes, genera los certificados y despliega:
+
+```powershell
+.\scripts\k8s-up.ps1
+kubectl get pods -n xsiam
+```
+
+| Que | Donde |
+|---|---|
+| Dashboard | `http://localhost:3000` |
+| Prometheus | `http://localhost:9090` |
+| Jaeger | `http://localhost:16686` |
+
+Pa apagar es `.\scripts\k8s-up.ps1 -Down`. Los manifiestos estan en `k8s/`.
+
+El script registra solo el usuario `analista.demo` con contrasena `demo1234` pa entrar al dashboard. Ojo que `-Down` borra el namespace y con el el volumen de postgres, asi que se pierden los usuarios y los eventos. Al levantar otra vez el script lo crea de nuevo.
+
+#### Descubrimiento
+
+Cada servicio tiene un Service **headless**, osea con `clusterIP: None`. Su nombre en el DNS regresa la IP de cada pod que esta listo. El middleware lo resuelve cada 5s y reparte con el mismo `balancer` round-robin de siempre. Es la misma funcion que antes hacia Consul y solo cambia de donde sale la lista.
+
+Con `DISCOVERY=dns` usa DNS y sin esa variable usa Consul. Los pods se anotan solos en el `/health` de status con su nombre como `service_id`, asi se ve cual replica contesto.
+
+#### mTLS
+
+El middleware le habla a cada pod por https en el `8443` presentando un certificado. Los servicios exigen certificado firmado por la CA del proyecto, TLS 1.3 de minimo y ademas solo aceptan la identidad `middleware`.
+
+-   `k8s/certs.sh` genera la CA y un certificado por servicio con openssl, dentro de un contenedor. Es la misma idea del `K8_Lab` del profe
+-   Los servidores llevan `extendedKeyUsage=serverAuth` y el SAN con el nombre del Service. El cliente lleva `clientAuth`
+-   Cada certificado vive en un Secret `tls-<servicio>` montado en `/etc/tls`
+-   Si `TLS_CERT_DIR` esta puesto y faltan archivos el servicio **se detiene** y no cae a http plano
+-   El puerto `9100` va sin TLS y solo sirve `/health` `/heartbeat` y `/metrics`. Hace falta pq kubelet y Prometheus no tienen certificado cliente
+-   Con TLS 1.3 el cliente sin certificado no falla al conectar sino en la primera lectura, es normal
+
+Pruebas en Go que arman una PKI en memoria, en `backend/internal/mtls/mtls_test.go`:
+
+```
+$ go test -v ./internal/mtls/
+--- PASS: TestSinCertificadoFalla
+--- PASS: TestCertificadoValidoPasa
+--- PASS: TestCertificadoExpiradoFalla
+--- PASS: TestOtraCAFalla
+--- PASS: TestEKUEquivocadoFalla
+--- PASS: TestCNNoAutorizadoRegresa403
+PASS
+```
+
+#### Observabilidad
+
+| Pilar | Con que | Donde se ve |
+|---|---|---|
+| Logs | Zap en json con `service` `pod` `trace_id` y `peer_cn` | `kubectl logs -n xsiam <pod>` |
+| Metricas | Prometheus, `/metrics` de cada pod en el `9100` | `http://localhost:9090` |
+| Trazas | OpenTelemetry mandando a Jaeger | `http://localhost:16686` |
+
+Metricas propias: `http_requests_total` `http_request_duration_seconds` `logins_total` `events_created_total` `kafka_messages_total` y `mtls_handshake_failures_total`. El paquete `internal/obs` es el mismo en los 4 servicios como `consul.go`.
+
+Los `log.Printf` que ya existian salen tambien en json gracias a `zap.RedirectStdLog`, sin reescribir ninguno.
+
+#### Pruebas en el cluster
+
+Todo esto se probo de verdad en minikube. El script `scripts/k8s-demo.ps1` corre los mismos pasos seguidos, y con `-Pause` se detiene en cada uno pa explicar.
+
+**1. Los 9 pods y el reparto entre replicas**
+
+```
+$ kubectl get pods -n xsiam
+accounts-865944bb69-bqfwx   1/1   Running
+accounts-865944bb69-kh65f   1/1   Running
+accounts-865944bb69-pcmcf   1/1   Running
+events-6fdffdd5b8-...       1/1   Running   x3
+status-bdf5c6ff8-...        1/1   Running   x3
+
+# seis consultas a /health, contesta una replica distinta cada vez
+  1 -> status-bdf5c6ff8-m842q
+  2 -> status-bdf5c6ff8-d47m7
+  3 -> status-bdf5c6ff8-dbkvq
+  4 -> status-bdf5c6ff8-m842q
+  ...
+```
+
+**2. mTLS directo a un pod de accounts**
+
+```
+a) sin certificado
+curl: (56) OpenSSL SSL_read: tlsv13 alert certificate required
+
+b) con el certificado del middleware
+{"service_id":"accounts-865944bb69-kh65f","status":"ok"}
+
+c) con el certificado de status, misma CA pero otra identidad
+curl: (56) OpenSSL SSL_read: ssl/tls alert bad certificate
+```
+
+El `curl.exe` de Windows usa schannel y no acepta certificados pem de cliente. Por eso la prueba se corre con un `curl` de linux dentro de docker.
+
+**3. Login por el middleware y eventos por kafka**
+
+```
+login con 'demo1234' -> 200
+login con 'mala'     -> 401
+#51 login_failed   medium
+#50 login_success  low
+```
+
+**4. Self-healing**
+
+Se borra un pod de accounts y se siguen haciendo logins. Las 6 peticiones dieron 200 y kubernetes creo otro pod solo.
+
+Antes de arreglarlo una de las 6 se perdia. El middleware tarda hasta 5s en enterarse de que un pod salio del DNS y el pod moria antes. La solucion fue un `preStop` con `sleep 6` en los 3 servicios, pa que el pod siga atendiendo mientras el DNS se actualiza.
+
+**5. Prometheus**
+
+```
+destinos arriba: 10 de 10     (los 9 pods y el middleware)
+```
+
+**6. Jaeger**
+
+Los 4 servicios mandan trazas. Una traza de login trae un solo `trace_id` con spans de `middleware` y `accounts`.
+
+#### Lo que no se hizo
+
+-   Sin Grafana, las metricas se ven en la UI de Prometheus
+-   Las trazas solo cubren http y el `traceparent` no viaja por los mensajes de Kafka
+-   Sin mTLS hacia Kafka ni Postgres
+-   Sin revocacion ni rotacion de certificados, duran 365 dias
+-   Un solo broker de Kafka y con volumen temporal
+-   El middleware responde 200 con el cuerpo del error si el cliente manda `Expect: 100-continue`, como hace PowerShell 5.1 por defecto. Los navegadores no lo mandan

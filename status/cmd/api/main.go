@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 	_ "github.com/mattn/go-sqlite3"
 
 	statusv1 "soc-mvp-distribuido/status/gen/statuspb/status/v1"
@@ -20,9 +19,15 @@ import (
 	"soc-mvp-distribuido/status/internal/consumer"
 	"soc-mvp-distribuido/status/internal/controller"
 	"soc-mvp-distribuido/status/internal/grpcserver"
+	"soc-mvp-distribuido/status/internal/mtls"
+	"soc-mvp-distribuido/status/internal/obs"
 )
 
 func main() {
+	// logs en json, metricas y trazas, lo primero pa que todo lo demas ya salga estructurado
+	shutdownObs := obs.Setup("status")
+	defer shutdownObs(context.Background())
+
 	dbPath := os.Getenv("SQLITE_PATH")
 	if dbPath == "" {
 		dbPath = "./status.db"
@@ -47,8 +52,9 @@ func main() {
 	}
 
 	r := chi.NewRouter()
-	r.Use(middleware.Logger)
+	r.Use(obs.Observe("status"))
 	r.Use(corsMiddleware)
+	r.Handle("/metrics", obs.MetricsHandler())
 
 	r.Get("/health", controller.Status)
 	r.Get("/heartbeat", controller.Heartbeat)
@@ -87,7 +93,37 @@ func main() {
 		log.Printf("WARNING: %v", err)
 	}
 
-	srv := &http.Server{Addr: ":" + port, Handler: r}
+	srv := &http.Server{Addr: ":" + port, Handler: obs.Wrap("status", r)}
+
+	// con TLS_CERT_DIR la API sale por el 8443 exigiendo certificado de cliente
+	// y se deja un puerto de operaciones 9100 SIN TLS solo pa probes y metricas
+	// kubelet no tiene certificado cliente asi que no podria revisar el puerto 8443
+	// si TLS_CERT_DIR esta puesto y faltan archivos el servicio se detiene y no cae a http plano
+	tlsDir := mtls.Dir()
+	if tlsDir != "" {
+		tlsCfg, err := mtls.ServerConfig(tlsDir)
+		if err != nil {
+			log.Fatalf("mtls activado pero no se pudo cargar: %v", err)
+		}
+
+		ops := chi.NewRouter()
+		ops.Handle("/metrics", obs.MetricsHandler())
+		ops.Get("/heartbeat", controller.Heartbeat)
+		go func() {
+			log.Printf("[%s] operaciones sin TLS en :9100", os.Getenv("SERVICE_ID"))
+			if err := http.ListenAndServe(":9100", ops); err != nil {
+				log.Fatalf("puerto de operaciones: %v", err)
+			}
+		}()
+
+		// solo el middleware puede hablarle a la API
+		srv = &http.Server{
+			Addr:      ":8443",
+			Handler:   obs.Wrap("status", mtls.RequireCN("middleware")(r)),
+			TLSConfig: tlsCfg,
+			ErrorLog:  mtls.ErrorLogger(),
+		}
+	}
 
 	// docker manda SIGTERM con "docker stop"
 	// al recibirlo nos damos de baja de consul y apagamos los dos servidores sin cortar nada
@@ -105,8 +141,15 @@ func main() {
 	}()
 
 	log.Printf("[%s] listening on :%s", os.Getenv("SERVICE_ID"), port)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatal(err)
+	var serveErr error
+	if tlsDir != "" {
+		log.Printf("[%s] mTLS escuchando en %s", os.Getenv("SERVICE_ID"), srv.Addr)
+		serveErr = srv.ListenAndServeTLS("", "")
+	} else {
+		serveErr = srv.ListenAndServe()
+	}
+	if serveErr != nil && serveErr != http.ErrServerClosed {
+		log.Fatal(serveErr)
 	}
 }
 

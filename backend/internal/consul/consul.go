@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -28,6 +29,13 @@ var (
 )
 
 // saca del entorno lo que se repite en Register y RegisterGRPC
+// en kubernetes consul no se usa pq los Services y el DNS ya hacen el descubrimiento
+// con CONSUL_DISABLED=true no se registra ni se da de baja nada
+// si no se apagara, register reintenta hasta 45s y el pod tardaria en estar listo
+func disabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("CONSUL_DISABLED")), "true")
+}
+
 func leerConfig() (name, address string, err error) {
 	consulAddr = getEnv("CONSUL_HTTP_ADDR", "http://consul:8500")
 	serviceID = os.Getenv("SERVICE_ID")
@@ -43,6 +51,10 @@ func leerConfig() (name, address string, err error) {
 // le dice a consul "aqui toy" por http
 // consul le pega a healthPath cada 5s y si falla 1 min seguido nos borra solo
 func Register(healthPath string) error {
+	if disabled() {
+		log.Printf("consul apagado con CONSUL_DISABLED, no me registro")
+		return nil
+	}
 	name, address, err := leerConfig()
 	if err != nil {
 		return err
@@ -68,6 +80,9 @@ func Register(healthPath string) error {
 // el check es tipo GRPC y consul le pregunta al health de grpc, el grpc.health.v1
 // que cada backend ya trae prendido
 func RegisterGRPC() error {
+	if disabled() {
+		return nil
+	}
 	name, address, err := leerConfig()
 	if err != nil {
 		return err
@@ -134,6 +149,9 @@ func register(id, name, address string, port int, check map[string]any) error {
 // se borra de consul tanto el http como el grpc
 // pa que nadie le mande trafico mientras se apaga
 func Deregister() {
+	if disabled() {
+		return
+	}
 	if serviceID == "" {
 		return
 	}

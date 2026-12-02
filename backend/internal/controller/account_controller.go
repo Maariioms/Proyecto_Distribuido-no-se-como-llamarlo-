@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"soc-mvp-distribuido/backend/internal/events"
+	"soc-mvp-distribuido/backend/internal/obs"
 	"soc-mvp-distribuido/backend/internal/repository"
 )
 
@@ -58,6 +59,7 @@ func (c *AccountController) Login(w http.ResponseWriter, r *http.Request) {
 
 	account, err := c.repo.Authenticate(r.Context(), req.Username, req.Password)
 	if errors.Is(err, repository.ErrInvalidCredentials) {
+		obs.LoginsTotal.WithLabelValues("failed").Inc()
 		c.publisher.Publish(r.Context(), "login_failed", "medium")
 		http.Error(w, "invalid username or password", http.StatusUnauthorized)
 		return
@@ -66,6 +68,7 @@ func (c *AccountController) Login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	obs.LoginsTotal.WithLabelValues("success").Inc()
 	c.publisher.Publish(r.Context(), "login_success", "low")
 	writeJSON(w, http.StatusOK, account)
 }

@@ -10,6 +10,7 @@ import (
 
 	"soc-mvp-distribuido/events/internal/kafkax"
 	"soc-mvp-distribuido/events/internal/model"
+	"soc-mvp-distribuido/events/internal/obs"
 )
 
 // envuelve a otro EventRepository y despues de guardar un evento lo publica en events.created
@@ -33,6 +34,8 @@ func (r *PublishingRepository) Create(ctx context.Context, eventType, severity s
 	if err != nil {
 		return event, err
 	}
+
+	obs.EventsCreated.WithLabelValues(event.Severity).Inc()
 
 	// ya esta guardado asi que si kafka falla solo se avisa y NO se regresa error
 	// perder un aviso para status es menos grave que decir que no se guardo el evento
